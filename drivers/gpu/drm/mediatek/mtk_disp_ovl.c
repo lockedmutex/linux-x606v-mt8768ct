@@ -955,6 +955,43 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(dev);
 
+	if (priv->data->mt6765 &&
+	    of_property_read_bool(dev->of_node, "mediatek,quiesce-on-probe")) {
+		int qret = pm_runtime_resume_and_get(dev);
+		if (!qret) {
+			qret = clk_prepare_enable(priv->clk);
+			if (!qret) {
+				u32 en = readl(priv->regs + DISP_REG_OVL_EN);
+				u32 src = readl(priv->regs + DISP_REG_OVL_SRC_CON);
+				unsigned int i;
+
+				writel(0, priv->regs + DISP_REG_OVL_INTEN);
+				writel(en & ~OVL_ENGINE_EN,
+				       priv->regs + DISP_REG_OVL_EN);
+				qret = mt6765_ovl_reset(dev);
+				writel(0, priv->regs + DISP_REG_OVL_SRC_CON);
+				writel(0, priv->regs + DISP_REG_OVL_EXT_CON);
+				writel(0, priv->regs + DISP_REG_OVL_SBCH);
+				writel(0, priv->regs + DISP_REG_OVL_SBCH_EXT);
+				for (i = 0; i < priv->data->layer_nr; i++)
+					writel(0, priv->regs + DISP_REG_OVL_RDMA_CTRL(i));
+				writel(0, priv->regs + DISP_REG_OVL_INTSTA);
+				clk_disable_unprepare(priv->clk);
+				if (qret)
+					dev_warn(dev, "bootloader OVL DMA reset timed out: %d (en=%#x src=%#x)\n",
+						 qret, en, src);
+				else
+					dev_info(dev, "quiesced bootloader OVL DMA (en=%#x src=%#x)\n",
+						 en, src);
+			} else {
+				dev_warn(dev, "quiesce clk_prepare_enable failed: %d\n", qret);
+			}
+			pm_runtime_put_sync(dev);
+		} else {
+			dev_warn(dev, "quiesce pm_runtime_resume_and_get failed: %d\n", qret);
+		}
+	}
+
 	ret = component_add(dev, &mtk_disp_ovl_component_ops);
 	if (ret) {
 		pm_runtime_disable(dev);

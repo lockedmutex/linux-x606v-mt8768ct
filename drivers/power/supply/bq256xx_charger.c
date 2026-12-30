@@ -256,6 +256,8 @@ struct bq256xx_device {
 	int jeita_base_ichg;
 	int jeita_base_vbatreg;
 	int jeita_zone;
+	int jeita_temp_miss;
+	bool jeita_fault_suspended;
 };
 
 /**
@@ -1202,6 +1204,8 @@ enum bq256xx_jeita_zone {
 #define BQ256XX_JEITA_WARM_DECIC	450	/* 45.0 C */
 #define BQ256XX_JEITA_HYST_DECIC	10	/* 1.0 C */
 #define BQ256XX_JEITA_WARM_VBAT_UV	4200000
+#define BQ256XX_JEITA_VALID_MIN_DECIC	(-400)	/* -40.0 C */
+#define BQ256XX_JEITA_VALID_MAX_DECIC	1000	/* 100.0 C */
 
 static int bq256xx_find_battery_temp(struct power_supply *psy, void *data)
 {
@@ -1248,6 +1252,27 @@ static enum bq256xx_jeita_zone bq256xx_jeita_classify(struct bq256xx_device *bq,
 	return BQ256XX_JEITA_NORMAL;
 }
 
+static void bq256xx_jeita_failsafe_suspend(struct bq256xx_device *bq,
+					   const char *reason, int temp_decic)
+{
+	int target_ichg = bq->jeita_base_ichg / 2;
+	int target_vbatreg = min(bq->jeita_base_vbatreg,
+				 BQ256XX_JEITA_WARM_VBAT_UV);
+
+	mutex_lock(&bq->lock);
+	if (!bq->jeita_fault_suspended) {
+		dev_warn(bq->dev, "JEITA fail-safe (%s, temp=%d): suspending charging\n",
+			 reason, temp_decic);
+		bq->chip_info->bq256xx_set_ichg(bq, target_ichg);
+		bq->chip_info->bq256xx_set_vbatreg(bq, target_vbatreg);
+		bq256xx_set_charge_type(bq, POWER_SUPPLY_CHARGE_TYPE_NONE);
+		bq->jeita_zone = BQ256XX_JEITA_UNKNOWN;
+		bq->jeita_fault_suspended = true;
+		power_supply_changed(bq->charger);
+	}
+	mutex_unlock(&bq->lock);
+}
+
 static void bq256xx_jeita_work(struct work_struct *work)
 {
 	struct bq256xx_device *bq = container_of(work, struct bq256xx_device,
@@ -1260,12 +1285,25 @@ static void bq256xx_jeita_work(struct work_struct *work)
 	if (!bq->jeita_enabled)
 		return;
 
-	if (!power_supply_for_each_psy(&temp_decic, bq256xx_find_battery_temp))
+	if (!power_supply_for_each_psy(&temp_decic, bq256xx_find_battery_temp)) {
+		bq->jeita_temp_miss++;
+		bq256xx_jeita_failsafe_suspend(bq, "sensor unavailable", 0);
 		goto reschedule;
+	}
+
+	if (temp_decic < BQ256XX_JEITA_VALID_MIN_DECIC ||
+	    temp_decic > BQ256XX_JEITA_VALID_MAX_DECIC) {
+		bq->jeita_temp_miss++;
+		bq256xx_jeita_failsafe_suspend(bq, "sensor out of range", temp_decic);
+		goto reschedule;
+	}
+
+	bq->jeita_temp_miss = 0;
 
 	mutex_lock(&bq->lock);
 	zone = bq256xx_jeita_classify(bq, temp_decic);
-	if (zone != bq->jeita_zone) {
+	if (zone != bq->jeita_zone || bq->jeita_fault_suspended) {
+		bq->jeita_fault_suspended = false;
 		switch (zone) {
 		case BQ256XX_JEITA_COLD:
 		case BQ256XX_JEITA_HOT:
@@ -1798,6 +1836,14 @@ static int bq256xx_hw_init(struct bq256xx_device *bq)
 		bq->jeita_temp_max = bat_info->temp_alert_max;
 		bq->jeita_enabled = true;
 		bq->jeita_zone = BQ256XX_JEITA_UNKNOWN;
+		/* Fail-closed at init: keep charging suspended until a valid temp is read. */
+		bq->jeita_fault_suspended = true;
+		ret = bq256xx_set_charge_type(bq, POWER_SUPPLY_CHARGE_TYPE_NONE);
+		if (ret) {
+			dev_warn(bq->dev, "JEITA init: failed to suspend charging (%d)\n", ret);
+			return ret;
+		}
+		dev_info(bq->dev, "JEITA init: charging suspended until valid battery temp\n");
 	}
 
 	power_supply_put_battery_info(bq->charger, bat_info);

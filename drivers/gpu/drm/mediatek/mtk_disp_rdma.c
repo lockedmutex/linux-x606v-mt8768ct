@@ -661,6 +661,35 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(dev);
 
+	if (priv->data->mt6765 &&
+	    of_property_read_bool(dev->of_node, "mediatek,quiesce-on-probe")) {
+		int qret = pm_runtime_resume_and_get(dev);
+		if (!qret) {
+			qret = clk_prepare_enable(priv->clk);
+			if (!qret) {
+				u32 gcon = readl(priv->regs + DISP_REG_RDMA_GLOBAL_CON);
+
+				rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON,
+						 RDMA_ENGINE_EN, 0);
+				writel(0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
+				writel(0, priv->regs + DISP_REG_RDMA_INT_STATUS);
+				qret = mt6765_rdma_reset(dev);
+				clk_disable_unprepare(priv->clk);
+				if (qret)
+					dev_warn(dev, "bootloader RDMA DMA reset timed out: %d (gcon=%#x)\n",
+						 qret, gcon);
+				else
+					dev_info(dev, "quiesced bootloader RDMA DMA (gcon=%#x)\n",
+						 gcon);
+			} else {
+				dev_warn(dev, "quiesce clk_prepare_enable failed: %d\n", qret);
+			}
+			pm_runtime_put_sync(dev);
+		} else {
+			dev_warn(dev, "quiesce pm_runtime_resume_and_get failed: %d\n", qret);
+		}
+	}
+
 	ret = component_add(dev, &mtk_disp_rdma_component_ops);
 	if (ret) {
 		pm_runtime_disable(dev);
