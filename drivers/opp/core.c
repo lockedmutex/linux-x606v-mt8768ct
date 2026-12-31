@@ -2030,6 +2030,13 @@ static int _opp_is_duplicate(struct device *dev, struct dev_pm_opp *new_opp,
 		if (opp_cmp < 0)
 			return 0;
 
+		/*
+		 * Ignore removed OPPs still kept on opp_list by external
+		 * references (e.g. lazy-linked required_opps) across retries.
+		 */
+		if (opp->removed)
+			continue;
+
 		/* Duplicate OPPs */
 		dev_warn(dev, "%s: duplicate OPPs detected. Existing: freq: %lu, volt: %lu, enabled: %d. New: freq: %lu, volt: %lu, enabled: %d\n",
 			 __func__, opp->rates[0], opp->supplies[0].u_volt,
