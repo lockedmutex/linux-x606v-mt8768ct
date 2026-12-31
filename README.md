@@ -3,8 +3,8 @@
 Linux `7.3.5` kernel tree for the **Lenovo Tab M10 FHD Plus (TB-X606V / `achilles6_row_call`)** powered by the MediaTek **MT8768CT** (MT6765 family, 2 GiB RAM, 32 GiB eMMC), configured for headless server operation.
 
 - **Maintainer:** `lockedmutex`
-- **Planned release:** `v0.1.0` *(not yet tagged; rebranded build pending hardware validation)*
-- **Target kernel release string:** `7.3.5-x606v-lockedmutex-v0.1.0`
+- **Release target:** `v0.2.0` (hardware validation pending)
+- **Target kernel release string:** `7.3.5-x606v-lockedmutex-v0.2.0`
 - **License:** GNU General Public License v2 (`COPYING` and `LICENSES/`); Device Tree file is dual-licensed `(GPL-2.0-only OR MIT)`. All original Linux, upstream fork, and contributor copyrights and authorship remain intact.
 
 > [!WARNING]
@@ -31,7 +31,7 @@ On top of `a4376ad5c`, the consolidated initial project commit adds:
 
 ## Kernel Configuration
 
-`arch/arm64/configs/lenovo-tb-x606v-server.config` is a **Kbuild configuration fragment** layered on top of `arch/arm64/configs/rabbit_r1_defconfig` (not a standalone defconfig). It enables watchdog, reboot-mode, MUSB PIO gadget, EXT4, ZRAM/zstd, cgroups/namespaces, `nftables`, WireGuard, `pstore`/`ramoops`, `SGM37604A` backlight, modular MediaTek CONSYS Wi-Fi (`=m`), disables unused/mismatched headless subsystems (GPU, panel, touch, audio, BT, GPS, LTE modem, Binder), and overrides `CONFIG_LOCALVERSION` to `-x606v-lockedmutex-v0.1.0` (`CONFIG_LOCALVERSION_AUTO` disabled).
+`arch/arm64/configs/lenovo-tb-x606v-server.config` is a **Kbuild configuration fragment** layered on top of `arch/arm64/configs/rabbit_r1_defconfig`. It configures the headless port, modular MediaTek CONSYS Wi-Fi, the release string, `-O2`, and Clang ThinLTO. The release build uses Clang/LLVM and LLD 23.1.8 with Cortex-A53 tuning through `KCFLAGS`. It retains the ARMv8-A baseline, Cortex-A53 erratum 843419 workaround, and existing preemption and scheduler settings.
 
 ---
 
@@ -40,20 +40,21 @@ On top of `a4376ad5c`, the consolidated initial project commit adds:
 Using Clang/LLVM (`ARCH=arm64 LLVM=1`) with an out-of-tree build directory:
 
 ```sh
-make -C . O=../out-v0.1.0 ARCH=arm64 LLVM=1 \
+make -C . O=../out-v0.2.0 ARCH=arm64 LLVM=1 \
   LOCALVERSION= KBUILD_BUILD_USER=lockedmutex KBUILD_BUILD_HOST=x606v-builder \
   rabbit_r1_defconfig lenovo-tb-x606v-server.config
 
-make -C . O=../out-v0.1.0 ARCH=arm64 LLVM=1 \
+make -C . O=../out-v0.2.0 ARCH=arm64 LLVM=1 \
   LOCALVERSION= KBUILD_BUILD_USER=lockedmutex KBUILD_BUILD_HOST=x606v-builder \
   syncconfig
 
-make -C . O=../out-v0.1.0 ARCH=arm64 LLVM=1 \
+make -C . O=../out-v0.2.0 ARCH=arm64 LLVM=1 \
   LOCALVERSION= kernelrelease
-# Expected: 7.3.5-x606v-lockedmutex-v0.1.0
+# Expected: 7.3.5-x606v-lockedmutex-v0.2.0
 
-make -C . O=../out-v0.1.0 ARCH=arm64 LLVM=1 -j"$(nproc)" \
+make -C . O=../out-v0.2.0 ARCH=arm64 LLVM=1 -j"$(nproc)" \
   LOCALVERSION= KBUILD_BUILD_USER=lockedmutex KBUILD_BUILD_HOST=x606v-builder \
+  KCFLAGS=-mtune=cortex-a53 \
   Image.gz dtbs modules
 ```
 
@@ -62,7 +63,7 @@ Passing `LOCALVERSION=` (explicitly empty) prevents `scripts/setlocalversion` fr
 ### Recommended Boot Command Line
 
 ```text
-bootopt=64S3,32N2,64N2 console=ttyS0,921600n1 panic=10 nr_cpus=4 clk_ignore_unused
+bootopt=64S3,32N2,64N2 console=ttyS0,921600n1 panic=10 maxcpus=4 clk_ignore_unused
 ```
 
 ---
@@ -87,18 +88,25 @@ Userspace packaging, external initramfs generation, OpenRC services, and Android
 
 ## Validation Status & Known Limitations
 
-- **Hardware-tested baseline (prior release string `7.3.5-android17-0-r1-itskenny0+`):** Booted on Lenovo TB-X606V with headless Alpine Linux `3.25.1`, USB NCM/ACM gadget, 5 GHz Wi-Fi via loadable modules, `0` `10205000.m4u` IOMMU fault IRQs/s after probe-time DMA quiescing, `SGM37604A` backlight at `0`, 3 consecutive software reboots, and a 30-minute idle soak test.
-- **Offline-only validation (rebranded release `7.3.5-x606v-lockedmutex-v0.1.0`):** Clean Clang/LLVM build of `Image.gz`, DTBs, and modules; verified `kernelrelease`, module `vermagic`, single-line `CONFIG_LOCALVERSION` diff versus the prior baseline config, byte-identical DTB, and AVB/`fdtoverlay` checks. **Not yet flashed or tested on hardware.**
+The `v0.2.0-rc3` fallback was boot-tested with all eight CPUs, SDR104 microSD,
+Wi-Fi, USB, and JEITA charge inhibition. The port corrects microSD card
+detect polarity, preserves userspace charge inhibition through JEITA
+transitions, protects the audio gate and stock SSPM/DXCC/SPM clocks, and
+supports delayed CPU activation in the OPP/passive-devfreq path. The optimized
+`v0.2.0` build requires separate hardware validation.
 
 ### Known Limitations
 
-- **Four active CPU cores (`nr_cpus=4`):** Cluster 1 (`cpu4–cpu7`) hangs during early boot.
-- **`clk_ignore_unused` required:** Gating unused clocks at `~0.89 s` triggers a `~60 s` BL31/watchdog reset loop.
-- **External microSD enumeration failure:** `11240000.mmc` probes but fails card enumeration (`cmd=8/55 error=0x2`).
-- **DVFSRC DRAM OPP transition timeouts:** `10012000.dvfsrc` logs non-fatal `timeout! target OPP: 3/5` warnings during dynamic scaling.
+- **Delayed CPU activation:** Boot with `maxcpus=4` and bring CPUs 4–7 online sequentially from userspace.
+- **`clk_ignore_unused` required:** Boot attempts with unused clock gating enabled have hung or reset. Unused power-domain optimization is also incomplete.
+- **Early display IOMMU faults:** A brief burst can occur before the bootloader display DMA engines are quiesced.
+- **DVFSRC DRAM OPP transition timeouts:** The initial rc3 fallback run completed transitions without errors, but wait timeouts recurred after recovery. The driver exposes diagnostic counters.
 - **Headless operation only:** Display panel, touchscreen, GPU, audio, Bluetooth, GPS, and LTE modem are omitted/disabled.
-- **Incomplete power management validation:** Extended continuous-power burn-in and battery longevity verification are still pending.
+- **Limited validation:** Charging across all JEITA zones, physical microSD hotplug, and extended stability on the new build have not been validated.
 - **DT binding documentation:** Custom `mediatek,quiesce-on-probe` and `lenovo,tb-x606v` are not yet documented in `Documentation/devicetree/bindings/`.
+
+Keep a verified working boot image and its matching modules before testing a
+replacement. See the Alpine recovery guide for fastboot and preloader recovery.
 
 ---
 
