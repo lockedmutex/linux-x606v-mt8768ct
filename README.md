@@ -3,7 +3,7 @@
 Linux `7.3.5` kernel tree for the **Lenovo Tab M10 FHD Plus (TB-X606V / `achilles6_row_call`)** powered by the MediaTek **MT8768CT** (MT6765 family, 2 GiB RAM, 32 GiB eMMC), configured for headless server operation.
 
 - **Maintainer:** `lockedmutex`
-- **Release target:** `v0.2.0` (hardware validation pending)
+- **Release target:** `v0.2.0` (initial hardware check passed)
 - **Target kernel release string:** `7.3.5-x606v-lockedmutex-v0.2.0`
 - **License:** GNU General Public License v2 (`COPYING` and `LICENSES/`); Device Tree file is dual-licensed `(GPL-2.0-only OR MIT)`. All original Linux, upstream fork, and contributor copyrights and authorship remain intact.
 
@@ -93,7 +93,10 @@ Wi-Fi, USB, and JEITA charge inhibition. The port corrects microSD card
 detect polarity, preserves userspace charge inhibition through JEITA
 transitions, protects the audio gate and stock SSPM/DXCC/SPM clocks, and
 supports delayed CPU activation in the OPP/passive-devfreq path. The optimized
-`v0.2.0` build requires separate hardware validation.
+`v0.2.0` build passed one supervised boot and short hardware check: all eight
+CPUs came online, Wi-Fi and USB worked, and the DRAM driver recorded 7,928
+successful transitions with no timeouts or devfreq update errors observed.
+This does not establish repeat-boot or long-term behavior.
 
 ### Known Limitations
 
@@ -102,7 +105,7 @@ supports delayed CPU activation in the OPP/passive-devfreq path. The optimized
 - **Early display IOMMU faults:** A brief burst can occur before the bootloader display DMA engines are quiesced.
 - **DVFSRC DRAM OPP transition timeouts:** The initial rc3 fallback run completed transitions without errors, but wait timeouts recurred after recovery. The driver exposes diagnostic counters.
 - **Headless operation only:** Display panel, touchscreen, GPU, audio, Bluetooth, GPS, and LTE modem are omitted/disabled.
-- **Limited validation:** Charging across all JEITA zones, physical microSD hotplug, and extended stability on the new build have not been validated.
+- **Limited validation:** The microSD enumerated at SDR104 but was read-only during the check. Charging across all JEITA zones, microSD writes and physical hotplug, and extended stability have not been validated.
 - **DT binding documentation:** Custom `mediatek,quiesce-on-probe` and `lenovo,tb-x606v` are not yet documented in `Documentation/devicetree/bindings/`.
 
 Keep a verified working boot image and its matching modules before testing a
