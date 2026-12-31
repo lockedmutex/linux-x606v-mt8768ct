@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause -->
+<!-- Copyright (c) 2026 lockedmutex -->
+
 # linux-x606v-mt8768ct
 
 Linux `7.3.5` kernel source tree for headless ARM64 operation on the
@@ -9,8 +12,9 @@ MediaTek **MT8768CT** (MT6765 family).
 - **Kernel release string:** `7.3.5-x606v-lockedmutex-v0.2.0`
 - **Architecture:** ARM64 (`aarch64`)
 - **Upstream base:** `a4376ad5c2620e9a4f9fc7710f4fdd7d3b328ced`
-- **License:** GPL-2.0 (`COPYING`, `LICENSES/`); Device Tree dual-licensed
-  `(GPL-2.0-only OR MIT)`; configuration fragment `MIT`.
+- **License:** Linux kernel GPL-2.0-only; project README and configuration
+  fragment BSD-2-Clause. See [Licensing & Exclusions](#licensing--exclusions)
+  for the device-tree licensing.
 
 > [!WARNING]
 > **Experimental software & battery safety:** This is an experimental,
@@ -99,8 +103,7 @@ leading to our base commit — nothing in upstream history has been rewritten:
 
 ## Kernel Features & Device-Specific Modifications
 
-The project delta on top of `a4376ad5c262` consists of 8 signed commits
-(`11 files changed, 1865 insertions(+), 237 deletions(-)`):
+The following hardware changes build on upstream commit `a4376ad5c262`:
 
 1. **Board Device Tree & LK handoff**
    ([`mt6765-lenovo-tb-x606v.dts`](arch/arm64/boot/dts/mediatek/mt6765-lenovo-tb-x606v.dts),
@@ -375,11 +378,15 @@ Contributions should follow standard Linux kernel and project conventions:
 
 ## Licensing & Exclusions
 
-- Kernel source modifications follow the Linux kernel license (**GPL-2.0**,
-  see [`COPYING`](COPYING) and [`LICENSES/`](LICENSES/)).
-- `arch/arm64/boot/dts/mediatek/mt6765-lenovo-tb-x606v.dts` is dual-licensed
-  **`(GPL-2.0-only OR MIT)`**.
-- `arch/arm64/configs/lenovo-tb-x606v-server.config` is licensed **MIT**.
+- Changes to existing kernel files retain those files' GPL-2.0-only
+  terms; see [`COPYING`](COPYING) and [`LICENSES/`](LICENSES/).
+- [`mt6765-lenovo-tb-x606v.dts`](arch/arm64/boot/dts/mediatek/mt6765-lenovo-tb-x606v.dts)
+  is distributed as a whole under **GPL-2.0-only**, using the GPL option
+  for the inherited TB-X606F device tree. Only the original TB-X606V
+  contributions to that file are also offered under **BSD-2-Clause**.
+- This README and the standalone
+  [`lenovo-tb-x606v-server.config`](arch/arm64/configs/lenovo-tb-x606v-server.config)
+  fragment use [**BSD-2-Clause**](LICENSES/preferred/BSD-2-Clause).
 
 This repository contains **no** proprietary MediaTek firmware, stock partition
 dumps, calibration/NVRAM data, prebuilt boot images, module archives, private

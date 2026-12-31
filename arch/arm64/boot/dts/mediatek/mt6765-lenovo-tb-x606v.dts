@@ -1,7 +1,11 @@
-// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Lenovo Tab M10 FHD Plus (TB-X606V / achilles6_row_call) headless server DTS.
  * SoC: MT8768CT (MT6765 family) + MT6357 PMIC, 2 GiB RAM, 32 GiB eMMC.
+ *
+ * Derived from mt6765-lenovo-tb-x606f.dts in the upstream MT6765 tree.
+ * Copyright (c) 2026 lockedmutex (original TB-X606V contributions).
+ * The original TB-X606V contributions are also available under BSD-2-Clause.
  *
  * Key differences from mt6765-lenovo-tb-x606f.dts:
  *  - ramoops uses 0x6ff00000 (size 0xe0000), moved from stock 0x47c90000 to avoid LK mblock R[8] conflict.
