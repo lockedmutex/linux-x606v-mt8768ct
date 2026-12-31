@@ -352,6 +352,8 @@
 };
 
 &mt6357_vdram_reg { regulator-always-on; };
+/* Dropping VMODEM at regulator cleanup stalls subsequent DRAM OPP changes. */
+&mt6357_vmodem_reg { regulator-always-on; };
 &mt6357_vusb33_reg { regulator-always-on; };
 &mt6357_vaux18_reg { regulator-always-on; };
 &mt6357_vio28_reg { regulator-always-on; };

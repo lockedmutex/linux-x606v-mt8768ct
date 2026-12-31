@@ -8,8 +8,13 @@ Linux `7.3.5` kernel source tree for headless ARM64 operation on the
 MediaTek **MT8768CT** (MT6765 family).
 
 - **Maintainer:** `lockedmutex`
-- **Release target:** `v0.2.0` (single supervised hardware check passed)
-- **Kernel release string:** `7.3.5-x606v-lockedmutex-v0.2.0`
+- **Source release:** `v0.3.0` (VMODEM device-tree fix)
+- **Kernel release string:** `7.3.5-lockedmutex-v0.3.0`
+
+Project SemVer is independent of the Linux version. Test images use the
+next project minor with `-unstable` before the version, for example
+`7.3.5-lockedmutex-unstable-v0.4.0`. Install matching modules for each
+kernel release and retain the previous modules for rollback.
 - **Architecture:** ARM64 (`aarch64`)
 - **Upstream base:** `a4376ad5c2620e9a4f9fc7710f4fdd7d3b328ced`
 - **License:** Linux kernel GPL-2.0-only; project README and configuration
@@ -69,7 +74,7 @@ Status reflects the `v0.2.0` headless build unless otherwise noted.
 | Fuel gauge & battery temp (`mt6357-gauge`) | **Working** | Supplies battery temperature to software JEITA monitor |
 | Thermal zones & CPU cooling | **Working** | SoC, CPU big/little, GPU, and battery zones registered |
 | Watchdog & reboot-mode (`mtk-wdt`) | **Working** | Built in |
-| DVFSRC DRAM scaling (`10012000.dvfsrc`) | **Partial** | Zero timeouts in one short `v0.2.0` boot; target-wait timeouts recurred on recovered `rc3-fallback` boots |
+| DVFSRC DRAM scaling (`10012000.dvfsrc`) | **Working in short tests** | Keeping VMODEM enabled restored scaling past delayed regulator cleanup on two boots. Long-term validation pending. |
 | Backlight (`sgm37604a`) | **Working** | Default brightness `0` for headless power savings |
 | Display DMA quiescing (`ovl0`, `ovl_2l0`, `rdma0`) | **Partial** | Quiesces stock LK DMA on probe; brief early M4U fault burst can occur prior to probe |
 | Unused clock gating / power domains | **Partial** | `clk_ignore_unused` still required; unused power-domain optimization incomplete |
@@ -159,7 +164,7 @@ The following hardware changes build on upstream commit `a4376ad5c262`:
      namespaces, nftables, WireGuard, pstore, modular CONSYS Wi-Fi, BTF,
      `-O2` (`CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y`), Clang ThinLTO
      (`CONFIG_LTO_CLANG_THIN=y`), and release suffix
-     `-x606v-lockedmutex-v0.2.0` (`# CONFIG_LOCALVERSION_AUTO is not set`).
+     `-lockedmutex-v0.3.0` (`# CONFIG_LOCALVERSION_AUTO is not set`).
    - Retains `CONFIG_ARM64_ERRATUM_843419=y` and the generic ARMv8-A baseline;
      disables mismatched/unused panel, touch, GPU, audio, BT, GPS, LTE, and
      Binder options.
@@ -199,7 +204,7 @@ make -C . O=../out-v0.2.0 ARCH=arm64 LLVM=1 \
 # 3. Verify the exact kernel release string
 make -C . O=../out-v0.2.0 ARCH=arm64 LLVM=1 \
   LOCALVERSION= kernelrelease
-# Expected: 7.3.5-x606v-lockedmutex-v0.2.0
+# Expected: 7.3.5-lockedmutex-v0.3.0
 
 # 4. Build compressed kernel, DTBs, and loadable modules
 make -C . O=../out-v0.2.0 ARCH=arm64 LLVM=1 -j"$(nproc)" \
@@ -212,7 +217,7 @@ Passing `LOCALVERSION=` (explicitly empty) prevents `scripts/setlocalversion`
 from appending `+` when `HEAD` is not at the bare `v7.3.5` tag.
 
 **Reproducibility note:** The configuration commands above have been verified
-to reproduce the `v0.2.0` `.config` and `kernelrelease` byte-identically.
+to keep the configured project version in `kernelrelease`.
 Bit-for-bit binary reproducibility across arbitrary hosts, toolchains, or
 build timestamps is **not** claimed or guaranteed.
 
@@ -338,11 +343,12 @@ throughput was not measured.
   early boot.
 - **Early display M4U faults:** A brief burst of `10205000.m4u` faults can
   occur before bootloader display DMA engines are quiesced on probe.
-- **DVFSRC timeout recurrence:** Although the single `v0.2.0` check saw zero
-  DVFSRC timeouts, target-wait timeouts (`wait_timeouts`) recurred on
-  recovered `v0.2.0-rc3-fallback` boots (e.g., rising from `8,536` to `8,705`
-  and `12,693` to `12,849`). Repeat-boot DVFSRC stability on `v0.2.0` is not
-  yet established.
+- **DRAM scaling:** On v0.2.0, regulator cleanup at 31 seconds disabled
+  VMODEM and VXO22. Keeping VXO22 alone still caused wait timeouts.
+  With VMODEM held on and VXO22 released, two short tests completed
+  315 and 362 DRAM transitions after cleanup with zero timeouts.
+  v0.3.0 changes the board DTB only. Overnight stability and the idle
+  power cost of retaining VMODEM remain unmeasured.
 - **Headless scope only:** Display panel, touchscreen, GPU, audio, camera,
   Bluetooth, GPS, and cellular/LTE modem are disabled or unsupported.
 - **Incomplete microSD & charging coverage:** Physical microSD hotplug and
