@@ -258,6 +258,22 @@ struct bq256xx_device {
 	int jeita_zone;
 	int jeita_temp_miss;
 	bool jeita_fault_suspended;
+	bool init_done;
+	bool usb2_nb_registered;
+	bool usb3_nb_registered;
+	/* Separated charging permission & hardware state (protected by @lock) */
+	bool user_charge_allowed;
+	bool user_ichg_limit_set;
+	int user_ichg_limit;
+	bool user_vbatreg_limit_set;
+	int user_vbatreg_limit;
+	bool jeita_temp_valid;
+	bool jeita_charge_allowed;
+	bool jeita_cfg_valid;
+	bool jeita_stopped;
+	bool chg_hw_known;
+	bool chg_hw_enabled;
+	char jeita_temp_source[32];
 };
 
 /**
@@ -460,13 +476,30 @@ static int bq256xx_get_state(struct bq256xx_device *bq,
 	return 0;
 }
 
+static int bq256xx_update_bits_safe(struct bq256xx_device *bq,
+				    unsigned int reg, unsigned int mask,
+				    unsigned int val, bool force)
+{
+	int ret;
+
+	ret = regmap_update_bits_base(bq->regmap, reg, mask, val,
+				      NULL, false, force);
+	if (ret)
+		regcache_drop_region(bq->regmap, reg, reg);
+
+	return ret;
+}
+
 static int bq256xx_set_charge_type(struct bq256xx_device *bq, int type)
 {
 	int chg_config = 0;
+	bool force = false;
 
 	switch (type) {
 	case POWER_SUPPLY_CHARGE_TYPE_NONE:
 		chg_config = 0x0;
+		/* Always push charge-disable to hardware on retry/safety paths. */
+		force = true;
 		break;
 	case POWER_SUPPLY_CHARGE_TYPE_TRICKLE:
 	case POWER_SUPPLY_CHARGE_TYPE_FAST:
@@ -476,9 +509,10 @@ static int bq256xx_set_charge_type(struct bq256xx_device *bq, int type)
 		return -EINVAL;
 	}
 
-	return regmap_update_bits(bq->regmap, BQ256XX_CHARGER_CONTROL_0,
+	return bq256xx_update_bits_safe(bq, BQ256XX_CHARGER_CONTROL_0,
 				BQ256XX_CHG_CONFIG_MASK,
-				(chg_config ? 1 : 0) << BQ256XX_CHG_CONFIG_BIT_SHIFT);
+				(chg_config ? 1 : 0) << BQ256XX_CHG_CONFIG_BIT_SHIFT,
+				force);
 }
 
 static int bq256xx_get_ichg_curr(struct bq256xx_device *bq)
@@ -524,8 +558,8 @@ static int bq256xx_set_ichg_curr(struct bq256xx_device *bq, int ichg)
 	ichg = clamp(ichg, BQ256XX_ICHG_MIN_uA, ichg_max);
 	ichg_reg_code = ichg / BQ256XX_ICHG_STEP_uA;
 
-	return regmap_update_bits(bq->regmap, BQ256XX_CHARGE_CURRENT_LIMIT,
-					BQ256XX_ICHG_MASK, ichg_reg_code);
+	return bq256xx_update_bits_safe(bq, BQ256XX_CHARGE_CURRENT_LIMIT,
+					BQ256XX_ICHG_MASK, ichg_reg_code, false);
 }
 
 static int bq25618_619_set_ichg_curr(struct bq256xx_device *bq, int ichg)
@@ -543,8 +577,8 @@ static int bq25618_619_set_ichg_curr(struct bq256xx_device *bq, int ichg)
 			bq25618_619_ichg_values) + BQ25618_ICHG_THRESH;
 	}
 
-	return regmap_update_bits(bq->regmap, BQ256XX_CHARGE_CURRENT_LIMIT,
-					BQ256XX_ICHG_MASK, ichg_reg_code);
+	return bq256xx_update_bits_safe(bq, BQ256XX_CHARGE_CURRENT_LIMIT,
+					BQ256XX_ICHG_MASK, ichg_reg_code, false);
 }
 
 static int bq25618_619_get_chrg_volt(struct bq256xx_device *bq)
@@ -645,9 +679,9 @@ static int bq25618_619_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
 						bq25618_619_vbatreg_values);
 	}
 
-	return regmap_update_bits(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT,
+	return bq256xx_update_bits_safe(bq, BQ256XX_BATTERY_VOLTAGE_LIMIT,
 				BQ256XX_VBATREG_MASK, vbatreg_reg_code <<
-						BQ256XX_VBATREG_BIT_SHIFT);
+						BQ256XX_VBATREG_BIT_SHIFT, false);
 }
 
 static int bq25611d_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
@@ -667,9 +701,9 @@ static int bq25611d_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
 						bq25611d_vbatreg_values);
 	}
 
-	return regmap_update_bits(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT,
+	return bq256xx_update_bits_safe(bq, BQ256XX_BATTERY_VOLTAGE_LIMIT,
 				BQ256XX_VBATREG_MASK, vbatreg_reg_code <<
-						BQ256XX_VBATREG_BIT_SHIFT);
+						BQ256XX_VBATREG_BIT_SHIFT, false);
 }
 
 static int bq2560x_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
@@ -682,9 +716,9 @@ static int bq2560x_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
 	vbatreg_reg_code = (vbatreg - BQ2560X_VBATREG_OFFSET_uV) /
 						BQ2560X_VBATREG_STEP_uV;
 
-	return regmap_update_bits(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT,
+	return bq256xx_update_bits_safe(bq, BQ256XX_BATTERY_VOLTAGE_LIMIT,
 				BQ256XX_VBATREG_MASK, vbatreg_reg_code <<
-						BQ256XX_VBATREG_BIT_SHIFT);
+						BQ256XX_VBATREG_BIT_SHIFT, false);
 }
 
 static int bq25601d_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
@@ -697,9 +731,9 @@ static int bq25601d_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
 	vbatreg_reg_code = (vbatreg - BQ25601D_VBATREG_OFFSET_uV) /
 						BQ2560X_VBATREG_STEP_uV;
 
-	return regmap_update_bits(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT,
+	return bq256xx_update_bits_safe(bq, BQ256XX_BATTERY_VOLTAGE_LIMIT,
 				BQ256XX_VBATREG_MASK, vbatreg_reg_code <<
-						BQ256XX_VBATREG_BIT_SHIFT);
+						BQ256XX_VBATREG_BIT_SHIFT, false);
 }
 
 static int bq256xx_set_ts_ignore(struct bq256xx_device *bq, bool ts_ignore)
@@ -892,22 +926,144 @@ static int bq256xx_set_input_curr_lim(struct bq256xx_device *bq, int iindpm)
 					BQ256XX_IINDPM_MASK, iindpm_reg_code);
 }
 
+static int bq256xx_disable_charge_retry(struct bq256xx_device *bq,
+					const char *reason)
+{
+	int attempt, ret = -EIO;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = bq->chip_info->bq256xx_set_charge_type(bq,
+					POWER_SUPPLY_CHARGE_TYPE_NONE);
+		if (!ret)
+			return 0;
+	}
+
+	dev_err_ratelimited(bq->dev,
+		"%s: failed to disable charging after 2 attempts (%d)\n",
+		reason, ret);
+	return ret;
+}
+
 static void bq256xx_charger_reset(void *data)
 {
 	struct bq256xx_device *bq = data;
 
+	mutex_lock(&bq->lock);
+	bq->jeita_stopped = true;
+	mutex_unlock(&bq->lock);
+
 	cancel_delayed_work_sync(&bq->jeita_work);
 
-	regmap_update_bits(bq->regmap, BQ256XX_PART_INFORMATION,
-					BQ256XX_REG_RST, BQ256XX_REG_RST);
+	if (bq->jeita_enabled) {
+		/*
+		 * Do not issue REG_RST when software JEITA is active: POR
+		 * defaults re-enable charging (CHG_CONFIG=1) after monitoring
+		 * stops. Disable charging while keeping NVDC power path active.
+		 */
+		mutex_lock(&bq->lock);
+		if (bq256xx_disable_charge_retry(bq, "removal/reset"))
+			bq->chg_hw_known = false;
+		else {
+			bq->chg_hw_known = true;
+			bq->chg_hw_enabled = false;
+		}
+		mutex_unlock(&bq->lock);
+	} else {
+		regmap_update_bits(bq->regmap, BQ256XX_PART_INFORMATION,
+				   BQ256XX_REG_RST, BQ256XX_REG_RST);
+	}
 
-	if (!IS_ERR_OR_NULL(bq->usb2_phy))
+	if (bq->usb2_nb_registered && !IS_ERR_OR_NULL(bq->usb2_phy)) {
 		usb_unregister_notifier(bq->usb2_phy, &bq->usb_nb);
+		bq->usb2_nb_registered = false;
+	}
 
-	if (!IS_ERR_OR_NULL(bq->usb3_phy))
+	if (bq->usb3_nb_registered && !IS_ERR_OR_NULL(bq->usb3_phy)) {
 		usb_unregister_notifier(bq->usb3_phy, &bq->usb_nb);
+		bq->usb3_nb_registered = false;
+	}
 
 	cancel_work_sync(&bq->usb_work);
+}
+
+enum bq256xx_jeita_zone {
+	BQ256XX_JEITA_UNKNOWN = 0,
+	BQ256XX_JEITA_COLD,
+	BQ256XX_JEITA_COOL,
+	BQ256XX_JEITA_NORMAL,
+	BQ256XX_JEITA_WARM,
+	BQ256XX_JEITA_HOT,
+};
+
+#define BQ256XX_JEITA_POLL_MS		30000
+#define BQ256XX_JEITA_COOL_DECIC	150	/* 15.0 C */
+#define BQ256XX_JEITA_WARM_DECIC	450	/* 45.0 C */
+#define BQ256XX_JEITA_HYST_DECIC	10	/* 1.0 C */
+#define BQ256XX_JEITA_WARM_VBAT_UV	4200000
+#define BQ256XX_JEITA_VALID_MIN_DECIC	(-400)	/* -40.0 C */
+#define BQ256XX_JEITA_VALID_MAX_DECIC	1000	/* 100.0 C */
+
+static void bq256xx_jeita_zone_limits(const struct bq256xx_device *bq,
+				      enum bq256xx_jeita_zone zone,
+				      int *ichg, int *vbatreg,
+				      bool *charge_allowed)
+{
+	switch (zone) {
+	case BQ256XX_JEITA_NORMAL:
+		*ichg = bq->jeita_base_ichg;
+		*vbatreg = bq->jeita_base_vbatreg;
+		*charge_allowed = true;
+		break;
+	case BQ256XX_JEITA_COOL:
+		*ichg = bq->jeita_base_ichg / 2;
+		*vbatreg = bq->jeita_base_vbatreg;
+		*charge_allowed = true;
+		break;
+	case BQ256XX_JEITA_WARM:
+		*ichg = bq->jeita_base_ichg / 2;
+		*vbatreg = min(bq->jeita_base_vbatreg,
+			       BQ256XX_JEITA_WARM_VBAT_UV);
+		*charge_allowed = true;
+		break;
+	case BQ256XX_JEITA_COLD:
+	case BQ256XX_JEITA_HOT:
+	case BQ256XX_JEITA_UNKNOWN:
+	default:
+		*ichg = bq->jeita_base_ichg / 2;
+		*vbatreg = min(bq->jeita_base_vbatreg,
+			       BQ256XX_JEITA_WARM_VBAT_UV);
+		*charge_allowed = false;
+		break;
+	}
+
+	if (bq->user_ichg_limit_set)
+		*ichg = min(*ichg, bq->user_ichg_limit);
+	if (bq->user_vbatreg_limit_set)
+		*vbatreg = min(*vbatreg, bq->user_vbatreg_limit);
+}
+
+static void bq256xx_jeita_abort_charge_locked(struct bq256xx_device *bq,
+					      const char *reason)
+{
+	int ret_chg;
+
+	bq->jeita_cfg_valid = false;
+	bq->jeita_charge_allowed = false;
+	bq->jeita_fault_suspended = false;
+	/* Invalidate all cached config registers on cached variants after reset/WDT. */
+	regcache_drop_region(bq->regmap, 0,
+			     bq->chip_info->bq256xx_regmap_config->max_register);
+	ret_chg = bq->chip_info->bq256xx_set_charge_type(bq,
+					POWER_SUPPLY_CHARGE_TYPE_NONE);
+	if (ret_chg) {
+		bq->chg_hw_known = false;
+		dev_err_ratelimited(bq->dev,
+			"%s: fail-safe charge disable failed (%d), will retry\n",
+			reason, ret_chg);
+	} else {
+		bq->chg_hw_known = true;
+		bq->chg_hw_enabled = false;
+	}
 }
 
 static int bq256xx_set_charger_property(struct power_supply *psy,
@@ -915,57 +1071,148 @@ static int bq256xx_set_charger_property(struct power_supply *psy,
 		const union power_supply_propval *val)
 {
 	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
+	int ichg_lim, vbat_lim, clamped;
+	bool jeita_ok, notify = false;
 	int ret = -EINVAL;
 
+	mutex_lock(&bq->lock);
+	if (!bq->init_done &&
+	    !(prop == POWER_SUPPLY_PROP_CHARGE_TYPE &&
+	      val->intval == POWER_SUPPLY_CHARGE_TYPE_NONE)) {
+		mutex_unlock(&bq->lock);
+		return -EAGAIN;
+	}
 	switch (prop) {
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = bq->chip_info->bq256xx_set_iindpm(bq, val->intval);
-		if (ret)
-			return ret;
 		break;
 
 	case POWER_SUPPLY_PROP_STATUS:
 		break;
 
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		ret = bq->chip_info->bq256xx_set_vbatreg(bq, val->intval);
-		if (ret)
-			return ret;
+		clamped = val->intval;
+		if (bq->jeita_enabled) {
+			int vmin = BQ2560X_VBATREG_MIN_uV;
+
+			if (bq->chip_info->model_id == BQ25601D)
+				vmin = BQ25601D_VBATREG_MIN_uV;
+			else if (bq->chip_info->model_id == BQ25611D)
+				vmin = BQ25611D_VBATREG_MIN_uV;
+			else if (bq->chip_info->model_id == BQ25618 ||
+				 bq->chip_info->model_id == BQ25619)
+				vmin = BQ25618_VBATREG_MIN_uV;
+
+			if (val->intval < vmin) {
+				ret = -EINVAL;
+				break;
+			}
+			bq->user_vbatreg_limit_set = true;
+			bq->user_vbatreg_limit = min_t(int, val->intval,
+						       bq->jeita_base_vbatreg);
+			bq256xx_jeita_zone_limits(bq,
+						  (bq->jeita_temp_valid &&
+						   bq->jeita_cfg_valid) ?
+						  bq->jeita_zone :
+						  BQ256XX_JEITA_UNKNOWN,
+						  &ichg_lim, &vbat_lim,
+						  &jeita_ok);
+			clamped = vbat_lim;
+		}
+		ret = bq->chip_info->bq256xx_set_vbatreg(bq, clamped);
+		if (ret && bq->jeita_enabled) {
+			bq256xx_jeita_abort_charge_locked(bq, "set_vbatreg");
+			notify = true;
+		}
 		break;
 
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		ret = bq->chip_info->bq256xx_set_ichg(bq, val->intval);
-		if (ret)
-			return ret;
+		clamped = val->intval;
+		if (bq->jeita_enabled) {
+			if (val->intval < 0) {
+				ret = -EINVAL;
+				break;
+			}
+			bq->user_ichg_limit_set = true;
+			bq->user_ichg_limit = min_t(int, val->intval,
+						    bq->jeita_base_ichg);
+			bq256xx_jeita_zone_limits(bq,
+						  (bq->jeita_temp_valid &&
+						   bq->jeita_cfg_valid) ?
+						  bq->jeita_zone :
+						  BQ256XX_JEITA_UNKNOWN,
+						  &ichg_lim, &vbat_lim,
+						  &jeita_ok);
+			clamped = ichg_lim;
+		}
+		ret = bq->chip_info->bq256xx_set_ichg(bq, clamped);
+		if (ret && bq->jeita_enabled) {
+			bq256xx_jeita_abort_charge_locked(bq, "set_ichg");
+			notify = true;
+		}
 		break;
 
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
 		ret = bq->chip_info->bq256xx_set_iprechg(bq, val->intval);
-		if (ret)
-			return ret;
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
 		ret = bq->chip_info->bq256xx_set_iterm(bq, val->intval);
-		if (ret)
-			return ret;
 		break;
 
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
 		ret = bq->chip_info->bq256xx_set_vindpm(bq, val->intval);
-		if (ret)
-			return ret;
 		break;
 
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+		if (val->intval == POWER_SUPPLY_CHARGE_TYPE_NONE) {
+			bq->user_charge_allowed = false;
+			ret = bq->chip_info->bq256xx_set_charge_type(bq,
+					POWER_SUPPLY_CHARGE_TYPE_NONE);
+			if (ret) {
+				bq->chg_hw_known = false;
+				dev_err_ratelimited(bq->dev,
+					"failed to disable charging (%d)\n", ret);
+			} else {
+				bq->chg_hw_known = true;
+				bq->chg_hw_enabled = false;
+			}
+			break;
+		}
+		if (val->intval != POWER_SUPPLY_CHARGE_TYPE_TRICKLE &&
+		    val->intval != POWER_SUPPLY_CHARGE_TYPE_FAST) {
+			ret = -EINVAL;
+			break;
+		}
+		if (bq->jeita_enabled &&
+		    (!bq->init_done || bq->jeita_stopped ||
+		     !bq->jeita_temp_valid || !bq->jeita_charge_allowed ||
+		     !bq->jeita_cfg_valid || !bq->chg_hw_known)) {
+			dev_warn_ratelimited(bq->dev,
+				"refusing charge enable: init=%d stopped=%d temp_valid=%d jeita_ok=%d cfg_valid=%d hw_known=%d\n",
+				bq->init_done, bq->jeita_stopped,
+				bq->jeita_temp_valid, bq->jeita_charge_allowed,
+				bq->jeita_cfg_valid, bq->chg_hw_known);
+			ret = -EPERM;
+			break;
+		}
 		ret = bq->chip_info->bq256xx_set_charge_type(bq, val->intval);
-		if (ret)
-			return ret;
+		if (ret) {
+			bq->chg_hw_known = false;
+		} else {
+			bq->user_charge_allowed = true;
+			bq->chg_hw_known = true;
+			bq->chg_hw_enabled = true;
+		}
 		break;
 
 	default:
 		break;
 	}
+	mutex_unlock(&bq->lock);
+
+	if (notify)
+		power_supply_changed(bq->charger);
 
 	return ret;
 }
@@ -1002,6 +1249,10 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
 	int ret = 0;
 
 	mutex_lock(&bq->lock);
+	if (!bq->init_done) {
+		mutex_unlock(&bq->lock);
+		return -EAGAIN;
+	}
 	ret = bq256xx_get_state(bq, &state);
 	mutex_unlock(&bq->lock);
 	if (ret)
@@ -1028,7 +1279,7 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
 		} else if (state.bat_fault) {
 			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 		} else {
-			switch (state.chrg_stat) {
+			switch (state.chrg_fault) {
 			case BQ256XX_CHRG_FAULT_INPUT:
 				val->intval =
 					POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
@@ -1044,22 +1295,24 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
 				break;
 			}
 
-			switch (state.ntc_fault) {
-			case BQ256XX_NTC_FAULT_WARM:
-				val->intval = POWER_SUPPLY_HEALTH_WARM;
-				break;
-			case BQ256XX_NTC_FAULT_COOL:
-				val->intval = POWER_SUPPLY_HEALTH_COOL;
-				break;
-			case BQ256XX_NTC_FAULT_COLD:
-				val->intval = POWER_SUPPLY_HEALTH_COLD;
-				break;
-			case BQ256XX_NTC_FAULT_HOT:
-				val->intval = POWER_SUPPLY_HEALTH_HOT;
-				break;
-			default:
-				val->intval = POWER_SUPPLY_HEALTH_GOOD;
-				break;
+			if (val->intval == POWER_SUPPLY_HEALTH_UNKNOWN) {
+				switch (state.ntc_fault) {
+				case BQ256XX_NTC_FAULT_WARM:
+					val->intval = POWER_SUPPLY_HEALTH_WARM;
+					break;
+				case BQ256XX_NTC_FAULT_COOL:
+					val->intval = POWER_SUPPLY_HEALTH_COOL;
+					break;
+				case BQ256XX_NTC_FAULT_COLD:
+					val->intval = POWER_SUPPLY_HEALTH_COLD;
+					break;
+				case BQ256XX_NTC_FAULT_HOT:
+					val->intval = POWER_SUPPLY_HEALTH_HOT;
+					break;
+				default:
+					val->intval = POWER_SUPPLY_HEALTH_GOOD;
+					break;
+				}
 			}
 		}
 		break;
@@ -1190,32 +1443,24 @@ static bool bq256xx_state_changed(struct bq256xx_device *bq,
 	return memcmp(&old_state, new_state, sizeof(struct bq256xx_state)) != 0;
 }
 
-enum bq256xx_jeita_zone {
-	BQ256XX_JEITA_UNKNOWN = 0,
-	BQ256XX_JEITA_COLD,
-	BQ256XX_JEITA_COOL,
-	BQ256XX_JEITA_NORMAL,
-	BQ256XX_JEITA_WARM,
-	BQ256XX_JEITA_HOT,
+struct bq256xx_temp_query {
+	int temp_decic;
+	int found;
+	char source_name[32];
 };
-
-#define BQ256XX_JEITA_POLL_MS		30000
-#define BQ256XX_JEITA_COOL_DECIC	150	/* 15.0 C */
-#define BQ256XX_JEITA_WARM_DECIC	450	/* 45.0 C */
-#define BQ256XX_JEITA_HYST_DECIC	10	/* 1.0 C */
-#define BQ256XX_JEITA_WARM_VBAT_UV	4200000
-#define BQ256XX_JEITA_VALID_MIN_DECIC	(-400)	/* -40.0 C */
-#define BQ256XX_JEITA_VALID_MAX_DECIC	1000	/* 100.0 C */
 
 static int bq256xx_find_battery_temp(struct power_supply *psy, void *data)
 {
+	struct bq256xx_temp_query *q = data;
 	union power_supply_propval val;
 
 	if (!psy || psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
 		return 0;
 
 	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, &val) == 0) {
-		*(int *)data = val.intval;
+		q->temp_decic = val.intval;
+		strscpy(q->source_name, psy->desc->name, sizeof(q->source_name));
+		q->found++;
 		return 1;
 	}
 	return 0;
@@ -1229,22 +1474,26 @@ static enum bq256xx_jeita_zone bq256xx_jeita_classify(struct bq256xx_device *bq,
 	int tcool = BQ256XX_JEITA_COOL_DECIC;
 	int twarm = BQ256XX_JEITA_WARM_DECIC;
 
-	/* Apply 1 C hysteresis when recovering from an outer zone */
-	if (bq->jeita_zone == BQ256XX_JEITA_COLD && temp_decic < tmin + BQ256XX_JEITA_HYST_DECIC)
-		return BQ256XX_JEITA_COLD;
-	if (bq->jeita_zone == BQ256XX_JEITA_HOT && temp_decic > tmax - BQ256XX_JEITA_HYST_DECIC)
-		return BQ256XX_JEITA_HOT;
-	if (bq->jeita_zone == BQ256XX_JEITA_COOL && temp_decic >= tmin &&
-	    temp_decic < tcool + BQ256XX_JEITA_HYST_DECIC)
-		return BQ256XX_JEITA_COOL;
-	if (bq->jeita_zone == BQ256XX_JEITA_WARM && temp_decic <= tmax &&
-	    temp_decic > twarm - BQ256XX_JEITA_HYST_DECIC)
-		return BQ256XX_JEITA_WARM;
-
+	/* Hard thermal limits always take precedence over hysteresis. */
 	if (temp_decic < tmin)
 		return BQ256XX_JEITA_COLD;
 	if (temp_decic >= tmax)
 		return BQ256XX_JEITA_HOT;
+
+	/* Apply 1 C hysteresis when recovering from an outer zone */
+	if (bq->jeita_zone == BQ256XX_JEITA_COLD &&
+	    temp_decic < tmin + BQ256XX_JEITA_HYST_DECIC)
+		return BQ256XX_JEITA_COLD;
+	if (bq->jeita_zone == BQ256XX_JEITA_HOT &&
+	    temp_decic > tmax - BQ256XX_JEITA_HYST_DECIC)
+		return BQ256XX_JEITA_HOT;
+	if (bq->jeita_zone == BQ256XX_JEITA_COOL &&
+	    temp_decic < tcool + BQ256XX_JEITA_HYST_DECIC)
+		return BQ256XX_JEITA_COOL;
+	if (bq->jeita_zone == BQ256XX_JEITA_WARM &&
+	    temp_decic > twarm - BQ256XX_JEITA_HYST_DECIC)
+		return BQ256XX_JEITA_WARM;
+
 	if (temp_decic < tcool)
 		return BQ256XX_JEITA_COOL;
 	if (temp_decic >= twarm)
@@ -1255,103 +1504,236 @@ static enum bq256xx_jeita_zone bq256xx_jeita_classify(struct bq256xx_device *bq,
 static void bq256xx_jeita_failsafe_suspend(struct bq256xx_device *bq,
 					   const char *reason, int temp_decic)
 {
-	int target_ichg = bq->jeita_base_ichg / 2;
-	int target_vbatreg = min(bq->jeita_base_vbatreg,
-				 BQ256XX_JEITA_WARM_VBAT_UV);
+	int target_ichg, target_vbatreg;
+	int ret_chg, ret_ichg, ret_vbatreg;
+	bool jeita_ok, notify = false;
 
 	mutex_lock(&bq->lock);
-	if (!bq->jeita_fault_suspended) {
-		dev_warn(bq->dev, "JEITA fail-safe (%s, temp=%d): suspending charging\n",
-			 reason, temp_decic);
-		bq->chip_info->bq256xx_set_ichg(bq, target_ichg);
-		bq->chip_info->bq256xx_set_vbatreg(bq, target_vbatreg);
-		bq256xx_set_charge_type(bq, POWER_SUPPLY_CHARGE_TYPE_NONE);
+	bq->jeita_temp_miss++;
+	bq->jeita_temp_valid = false;
+	bq->jeita_charge_allowed = false;
+
+	if (!bq->jeita_fault_suspended || !bq->chg_hw_known ||
+	    bq->chg_hw_enabled || !bq->jeita_cfg_valid) {
+		bq256xx_jeita_zone_limits(bq, BQ256XX_JEITA_UNKNOWN,
+					  &target_ichg, &target_vbatreg,
+					  &jeita_ok);
+
+		/* Prioritize disabling charging before secondary limit writes. */
+		ret_chg = bq->chip_info->bq256xx_set_charge_type(bq,
+					POWER_SUPPLY_CHARGE_TYPE_NONE);
+		if (ret_chg) {
+			bq->chg_hw_known = false;
+			dev_err_ratelimited(bq->dev,
+				"JEITA fail-safe (%s, temp=%d): charge disable failed (%d), will retry\n",
+				reason, temp_decic, ret_chg);
+		} else {
+			bq->chg_hw_known = true;
+			bq->chg_hw_enabled = false;
+		}
+
+		ret_ichg = bq->chip_info->bq256xx_set_ichg(bq, target_ichg);
+		ret_vbatreg = bq->chip_info->bq256xx_set_vbatreg(bq, target_vbatreg);
+		bq->jeita_cfg_valid = (ret_ichg == 0 && ret_vbatreg == 0);
+		if (!bq->jeita_cfg_valid)
+			dev_err_ratelimited(bq->dev,
+				"JEITA fail-safe (%s): limit write failed (ichg=%d vbat=%d), will retry\n",
+				reason, ret_ichg, ret_vbatreg);
+
 		bq->jeita_zone = BQ256XX_JEITA_UNKNOWN;
-		bq->jeita_fault_suspended = true;
-		power_supply_changed(bq->charger);
+		/* Only latch suspended once disable and fallback limits succeed. */
+		if (ret_chg == 0 && bq->jeita_cfg_valid) {
+			if (!bq->jeita_fault_suspended)
+				dev_warn_ratelimited(bq->dev,
+					"JEITA fail-safe (%s, temp=%d): charging suspended\n",
+					reason, temp_decic);
+			bq->jeita_fault_suspended = true;
+		} else {
+			bq->jeita_fault_suspended = false;
+		}
+		notify = true;
 	}
 	mutex_unlock(&bq->lock);
+
+	if (notify)
+		power_supply_changed(bq->charger);
+}
+
+static void bq256xx_jeita_log_zone(struct bq256xx_device *bq,
+				   enum bq256xx_jeita_zone zone,
+				   int temp_decic, int target_ichg,
+				   int target_vbatreg)
+{
+	if (zone == bq->jeita_zone)
+		return;
+
+	if (zone == BQ256XX_JEITA_WARM)
+		dev_info(bq->dev,
+			 "JEITA WARM (%d.%d C): limiting to %d uA / %d uV (user_allow=%d)\n",
+			 temp_decic / 10, abs(temp_decic % 10),
+			 target_ichg, target_vbatreg, bq->user_charge_allowed);
+	else if (zone == BQ256XX_JEITA_COOL)
+		dev_info(bq->dev,
+			 "JEITA COOL (%d.%d C): limiting to %d uA (user_allow=%d)\n",
+			 temp_decic / 10, abs(temp_decic % 10),
+			 target_ichg, bq->user_charge_allowed);
+	else if (bq->jeita_zone != BQ256XX_JEITA_UNKNOWN)
+		dev_info(bq->dev,
+			 "JEITA NORMAL (%d.%d C): restoring %d uA / %d uV (user_allow=%d)\n",
+			 temp_decic / 10, abs(temp_decic % 10),
+			 target_ichg, target_vbatreg, bq->user_charge_allowed);
 }
 
 static void bq256xx_jeita_work(struct work_struct *work)
 {
 	struct bq256xx_device *bq = container_of(work, struct bq256xx_device,
 						 jeita_work.work);
-	int temp_decic = 0;
+	int ret_psy;
+	struct bq256xx_temp_query tq = { };
+	int temp_decic;
 	enum bq256xx_jeita_zone zone;
 	int target_ichg, target_vbatreg;
+	int ret_chg, ret_ichg, ret_vbatreg;
+	bool zone_allows, want_enable, need_update, notify = false;
 	enum power_supply_charge_type target_type;
 
 	if (!bq->jeita_enabled)
 		return;
 
-	if (!power_supply_for_each_psy(&temp_decic, bq256xx_find_battery_temp)) {
-		bq->jeita_temp_miss++;
-		bq256xx_jeita_failsafe_suspend(bq, "sensor unavailable", 0);
+	ret_psy = power_supply_for_each_psy(&tq, bq256xx_find_battery_temp);
+	if (ret_psy <= 0) {
+		bq256xx_jeita_failsafe_suspend(bq,
+			ret_psy < 0 ? "sensor query error" : "sensor unavailable",
+			ret_psy);
 		goto reschedule;
 	}
+	temp_decic = tq.temp_decic;
 
 	if (temp_decic < BQ256XX_JEITA_VALID_MIN_DECIC ||
 	    temp_decic > BQ256XX_JEITA_VALID_MAX_DECIC) {
-		bq->jeita_temp_miss++;
 		bq256xx_jeita_failsafe_suspend(bq, "sensor out of range", temp_decic);
 		goto reschedule;
 	}
 
-	bq->jeita_temp_miss = 0;
-
 	mutex_lock(&bq->lock);
-	zone = bq256xx_jeita_classify(bq, temp_decic);
-	if (zone != bq->jeita_zone || bq->jeita_fault_suspended) {
-		bq->jeita_fault_suspended = false;
-		switch (zone) {
-		case BQ256XX_JEITA_COLD:
-		case BQ256XX_JEITA_HOT:
-			target_type = POWER_SUPPLY_CHARGE_TYPE_NONE;
-			target_ichg = bq->jeita_base_ichg / 2;
-			target_vbatreg = min(bq->jeita_base_vbatreg,
-					     BQ256XX_JEITA_WARM_VBAT_UV);
-			dev_warn(bq->dev, "JEITA %s (%d.%d C): suspending charging\n",
-				 zone == BQ256XX_JEITA_COLD ? "COLD" : "HOT",
-				 temp_decic / 10, abs(temp_decic % 10));
-			break;
-		case BQ256XX_JEITA_WARM:
-			target_type = POWER_SUPPLY_CHARGE_TYPE_FAST;
-			target_ichg = bq->jeita_base_ichg / 2;
-			target_vbatreg = min(bq->jeita_base_vbatreg,
-					     BQ256XX_JEITA_WARM_VBAT_UV);
-			dev_info(bq->dev, "JEITA WARM (%d.%d C): limiting to %d uA / %d uV\n",
-				 temp_decic / 10, abs(temp_decic % 10),
-				 target_ichg, target_vbatreg);
-			break;
-		case BQ256XX_JEITA_COOL:
-			target_type = POWER_SUPPLY_CHARGE_TYPE_FAST;
-			target_ichg = bq->jeita_base_ichg / 2;
-			target_vbatreg = bq->jeita_base_vbatreg;
-			dev_info(bq->dev, "JEITA COOL (%d.%d C): limiting to %d uA\n",
-				 temp_decic / 10, abs(temp_decic % 10), target_ichg);
-			break;
-		default:
-			target_type = POWER_SUPPLY_CHARGE_TYPE_FAST;
-			target_ichg = bq->jeita_base_ichg;
-			target_vbatreg = bq->jeita_base_vbatreg;
-			if (bq->jeita_zone != BQ256XX_JEITA_UNKNOWN)
-				dev_info(bq->dev, "JEITA NORMAL (%d.%d C): restoring %d uA / %d uV\n",
-					 temp_decic / 10, abs(temp_decic % 10),
-					 target_ichg, target_vbatreg);
-			break;
-		}
+	if (bq->jeita_stopped) {
+		mutex_unlock(&bq->lock);
+		return;
+	}
+	if (strcmp(bq->jeita_temp_source, tq.source_name) != 0) {
+		strscpy(bq->jeita_temp_source, tq.source_name,
+			sizeof(bq->jeita_temp_source));
+		dev_info(bq->dev, "JEITA temp source: %s\n",
+			 bq->jeita_temp_source);
+	}
+	bq->jeita_temp_miss = 0;
+	bq->jeita_temp_valid = true;
 
-		bq->chip_info->bq256xx_set_ichg(bq, target_ichg);
-		bq->chip_info->bq256xx_set_vbatreg(bq, target_vbatreg);
-		bq256xx_set_charge_type(bq, target_type);
-		bq->jeita_zone = zone;
-		power_supply_changed(bq->charger);
+	zone = bq256xx_jeita_classify(bq, temp_decic);
+	bq256xx_jeita_zone_limits(bq, zone, &target_ichg, &target_vbatreg,
+				  &zone_allows);
+	want_enable = bq->user_charge_allowed && zone_allows;
+	need_update = (zone != bq->jeita_zone) || bq->jeita_fault_suspended ||
+		      (bq->jeita_charge_allowed != zone_allows) ||
+		      !bq->jeita_cfg_valid || !bq->chg_hw_known ||
+		      (bq->chg_hw_enabled != want_enable);
+
+	if (need_update) {
+		bq->jeita_charge_allowed = zone_allows;
+
+		if (!zone_allows) {
+			/* Disable charging first when entering COLD or HOT. */
+			ret_chg = bq->chip_info->bq256xx_set_charge_type(bq,
+						POWER_SUPPLY_CHARGE_TYPE_NONE);
+			if (ret_chg) {
+				bq->chg_hw_known = false;
+				dev_err_ratelimited(bq->dev,
+					"JEITA %s (%d.%d C): charge disable failed (%d), will retry\n",
+					zone == BQ256XX_JEITA_COLD ? "COLD" : "HOT",
+					temp_decic / 10, abs(temp_decic % 10), ret_chg);
+			} else {
+				bq->chg_hw_known = true;
+				bq->chg_hw_enabled = false;
+			}
+
+			ret_ichg = bq->chip_info->bq256xx_set_ichg(bq, target_ichg);
+			ret_vbatreg = bq->chip_info->bq256xx_set_vbatreg(bq, target_vbatreg);
+			bq->jeita_cfg_valid = (ret_ichg == 0 && ret_vbatreg == 0);
+			if (!bq->jeita_cfg_valid)
+				dev_err_ratelimited(bq->dev,
+					"JEITA %s: limit write failed (ichg=%d vbat=%d), will retry\n",
+					zone == BQ256XX_JEITA_COLD ? "COLD" : "HOT",
+					ret_ichg, ret_vbatreg);
+
+			if (ret_chg == 0 && bq->jeita_cfg_valid) {
+				if (zone != bq->jeita_zone)
+					dev_warn_ratelimited(bq->dev,
+						"JEITA %s (%d.%d C): suspending charging\n",
+						zone == BQ256XX_JEITA_COLD ? "COLD" : "HOT",
+						temp_decic / 10, abs(temp_decic % 10));
+				bq->jeita_zone = zone;
+				bq->jeita_fault_suspended = false;
+			}
+			notify = true;
+		} else {
+			/* Program current/voltage limits before ever enabling charge. */
+			ret_ichg = bq->chip_info->bq256xx_set_ichg(bq, target_ichg);
+			ret_vbatreg = bq->chip_info->bq256xx_set_vbatreg(bq, target_vbatreg);
+			bq->jeita_cfg_valid = (ret_ichg == 0 && ret_vbatreg == 0);
+
+			if (!bq->jeita_cfg_valid) {
+				/* Partial/failed limit write: fail closed and retry later. */
+				ret_chg = bq->chip_info->bq256xx_set_charge_type(bq,
+							POWER_SUPPLY_CHARGE_TYPE_NONE);
+				if (ret_chg) {
+					bq->chg_hw_known = false;
+				} else {
+					bq->chg_hw_known = true;
+					bq->chg_hw_enabled = false;
+				}
+				dev_err_ratelimited(bq->dev,
+					"JEITA limit write failed (ichg=%d vbat=%d chg_off=%d), keeping disabled\n",
+					ret_ichg, ret_vbatreg, ret_chg);
+				notify = true;
+			} else {
+				target_type = want_enable ?
+					POWER_SUPPLY_CHARGE_TYPE_FAST :
+					POWER_SUPPLY_CHARGE_TYPE_NONE;
+				ret_chg = bq->chip_info->bq256xx_set_charge_type(bq,
+										 target_type);
+				if (ret_chg) {
+					/* Invalidate state so setters stay conservative. */
+					bq->chg_hw_known = false;
+					bq->jeita_cfg_valid = false;
+					bq->jeita_charge_allowed = false;
+					dev_err_ratelimited(bq->dev,
+						"JEITA charge_type=%d write failed (%d), invalidating state for retry\n",
+						target_type, ret_chg);
+				} else {
+					bq->chg_hw_known = true;
+					bq->chg_hw_enabled = want_enable;
+					bq256xx_jeita_log_zone(bq, zone,
+							       temp_decic,
+							       target_ichg,
+							       target_vbatreg);
+					bq->jeita_zone = zone;
+					bq->jeita_fault_suspended = false;
+				}
+				notify = true;
+			}
+		}
 	}
 	mutex_unlock(&bq->lock);
 
+	if (notify)
+		power_supply_changed(bq->charger);
+
 reschedule:
-	schedule_delayed_work(&bq->jeita_work, msecs_to_jiffies(BQ256XX_JEITA_POLL_MS));
+	mutex_lock(&bq->lock);
+	if (!bq->jeita_stopped)
+		schedule_delayed_work(&bq->jeita_work,
+				      msecs_to_jiffies(BQ256XX_JEITA_POLL_MS));
+	mutex_unlock(&bq->lock);
 }
 
 static irqreturn_t bq256xx_irq_handler_thread(int irq, void *private)
@@ -1360,6 +1742,13 @@ static irqreturn_t bq256xx_irq_handler_thread(int irq, void *private)
 	struct bq256xx_state state;
 	int ret;
 
+	mutex_lock(&bq->lock);
+	if (!bq->init_done || bq->jeita_stopped) {
+		mutex_unlock(&bq->lock);
+		goto irq_out;
+	}
+	mutex_unlock(&bq->lock);
+
 	ret = bq256xx_get_state(bq, &state);
 	if (ret < 0)
 		goto irq_out;
@@ -1367,6 +1756,27 @@ static irqreturn_t bq256xx_irq_handler_thread(int irq, void *private)
 	if (state.online && bq->init_data.iindpm &&
 	    bq->chip_info->bq256xx_get_iindpm(bq) < bq->init_data.iindpm)
 		bq->chip_info->bq256xx_set_iindpm(bq, bq->init_data.iindpm);
+
+	if (bq->jeita_enabled) {
+		bool unexpected_chg;
+
+		mutex_lock(&bq->lock);
+		unexpected_chg = bq->chg_hw_known && !bq->chg_hw_enabled &&
+				 state.chrg_stat != BQ256XX_CHRG_STAT_NOT_CHRGING;
+		if (state.wdt_fault || unexpected_chg) {
+			dev_warn_ratelimited(bq->dev,
+				"JEITA HW state mismatch (wdt=%u chrg_stat=0x%x): invalidating & re-evaluating\n",
+				state.wdt_fault, state.chrg_stat);
+			bq256xx_jeita_abort_charge_locked(bq, "irq_mismatch");
+			bq->state = state;
+			if (!bq->jeita_stopped)
+				mod_delayed_work(system_wq, &bq->jeita_work, 0);
+			mutex_unlock(&bq->lock);
+			power_supply_changed(bq->charger);
+			goto irq_out;
+		}
+		mutex_unlock(&bq->lock);
+	}
 
 	if (!bq256xx_state_changed(bq, &state))
 		goto irq_out;
@@ -1472,7 +1882,7 @@ static const struct regmap_config bq25611d_regmap_config = {
 	.max_register = BQ256XX_CHARGER_CONTROL_4,
 	.reg_defaults	= bq25611d_reg_defs,
 	.num_reg_defaults = ARRAY_SIZE(bq25611d_reg_defs),
-	.cache_type = REGCACHE_FLAT,
+	.cache_type = REGCACHE_FLAT_S,
 	.volatile_reg = bq256xx_is_volatile_reg,
 };
 
@@ -1483,7 +1893,7 @@ static const struct regmap_config bq25618_619_regmap_config = {
 	.max_register = BQ256XX_CHARGER_CONTROL_4,
 	.reg_defaults	= bq25618_619_reg_defs,
 	.num_reg_defaults = ARRAY_SIZE(bq25618_619_reg_defs),
-	.cache_type = REGCACHE_FLAT,
+	.cache_type = REGCACHE_FLAT_S,
 	.volatile_reg = bq256xx_is_volatile_reg,
 };
 
@@ -1729,7 +2139,7 @@ static int bq256xx_power_supply_init(struct bq256xx_device *bq,
 
 static int bq256xx_hw_init(struct bq256xx_device *bq)
 {
-	struct power_supply_battery_info *bat_info;
+	struct power_supply_battery_info *bat_info = NULL;
 	int wd_reg_val = BQ256XX_WATCHDOG_DIS;
 	u32 ichg = bq->chip_info->bq256xx_def_ichg;
 	u32 vbatreg = bq->chip_info->bq256xx_def_vbatreg;
@@ -1758,26 +2168,13 @@ static int bq256xx_hw_init(struct bq256xx_device *bq)
 	if (ret == -ENOMEM)
 		return ret;
 
-	if (ret) {
-		dev_warn(bq->dev, "battery info missing, default values will be applied\n");
-
-		bat_info->constant_charge_current_max_ua =
-				bq->chip_info->bq256xx_def_ichg;
-
-		bat_info->constant_charge_voltage_max_uv =
-				bq->chip_info->bq256xx_def_vbatreg;
-
-		bat_info->precharge_current_ua =
-				bq->chip_info->bq256xx_def_iprechg;
-
-		bat_info->charge_term_current_ua =
-				bq->chip_info->bq256xx_def_iterm;
-
-		bq->init_data.ichg_max =
-				bq->chip_info->bq256xx_max_ichg;
-
-		bq->init_data.vbatreg_max =
-				bq->chip_info->bq256xx_max_vbatreg;
+	if (ret || !bat_info) {
+		dev_warn(bq->dev,
+			 "battery info missing (%d), default values will be applied\n",
+			 ret);
+		bq->init_data.ichg_max = bq->chip_info->bq256xx_max_ichg;
+		bq->init_data.vbatreg_max = bq->chip_info->bq256xx_max_vbatreg;
+		bat_info = NULL;
 	} else {
 		bq->init_data.ichg_max =
 			bat_info->constant_charge_current_max_ua;
@@ -1797,58 +2194,68 @@ static int bq256xx_hw_init(struct bq256xx_device *bq)
 			iterm = bat_info->charge_term_current_ua;
 	}
 
-	ret = bq->chip_info->bq256xx_set_vindpm(bq, bq->init_data.vindpm);
-	if (ret)
-		return ret;
-
-	ret = bq->chip_info->bq256xx_set_iindpm(bq, bq->init_data.iindpm);
-	if (ret)
-		return ret;
-
-	ret = bq->chip_info->bq256xx_set_ichg(bq, ichg);
-	if (ret)
-		return ret;
-
-	ret = bq->chip_info->bq256xx_set_iprechg(bq, iprechg);
-	if (ret)
-		return ret;
-
-	ret = bq->chip_info->bq256xx_set_vbatreg(bq, vbatreg);
-	if (ret)
-		return ret;
-
-	ret = bq->chip_info->bq256xx_set_iterm(bq, iterm);
-	if (ret)
-		return ret;
-
-	if (bq->chip_info->bq256xx_set_ts_ignore) {
-		ret = bq->chip_info->bq256xx_set_ts_ignore(bq, bq->init_data.ts_ignore);
-		if (ret)
-			return ret;
-	}
-
-	bq->jeita_base_ichg = ichg;
-	bq->jeita_base_vbatreg = vbatreg;
-	if (bat_info->temp_alert_min != INT_MIN &&
+	/* Fail-closed early when software JEITA applies before other writes. */
+	if (bat_info &&
+	    bat_info->temp_alert_min != INT_MIN &&
 	    bat_info->temp_alert_max != INT_MAX &&
 	    bat_info->temp_alert_min < bat_info->temp_alert_max) {
 		bq->jeita_temp_min = bat_info->temp_alert_min;
 		bq->jeita_temp_max = bat_info->temp_alert_max;
 		bq->jeita_enabled = true;
 		bq->jeita_zone = BQ256XX_JEITA_UNKNOWN;
-		/* Fail-closed at init: keep charging suspended until a valid temp is read. */
-		bq->jeita_fault_suspended = true;
-		ret = bq256xx_set_charge_type(bq, POWER_SUPPLY_CHARGE_TYPE_NONE);
+		bq->jeita_temp_valid = false;
+		bq->jeita_charge_allowed = false;
+		bq->jeita_cfg_valid = false;
+		ret = bq256xx_disable_charge_retry(bq, "JEITA init");
 		if (ret) {
-			dev_warn(bq->dev, "JEITA init: failed to suspend charging (%d)\n", ret);
-			return ret;
+			bq->chg_hw_known = false;
+			goto out_put_bat_info;
 		}
+		bq->chg_hw_known = true;
+		bq->chg_hw_enabled = false;
+		bq->jeita_fault_suspended = true;
 		dev_info(bq->dev, "JEITA init: charging suspended until valid battery temp\n");
 	}
 
-	power_supply_put_battery_info(bq->charger, bat_info);
+	ret = bq->chip_info->bq256xx_set_vindpm(bq, bq->init_data.vindpm);
+	if (ret)
+		goto out_put_bat_info;
 
-	return 0;
+	ret = bq->chip_info->bq256xx_set_iindpm(bq, bq->init_data.iindpm);
+	if (ret)
+		goto out_put_bat_info;
+
+	ret = bq->chip_info->bq256xx_set_ichg(bq, ichg);
+	if (ret)
+		goto out_put_bat_info;
+
+	ret = bq->chip_info->bq256xx_set_iprechg(bq, iprechg);
+	if (ret)
+		goto out_put_bat_info;
+
+	ret = bq->chip_info->bq256xx_set_vbatreg(bq, vbatreg);
+	if (ret)
+		goto out_put_bat_info;
+
+	ret = bq->chip_info->bq256xx_set_iterm(bq, iterm);
+	if (ret)
+		goto out_put_bat_info;
+
+	if (bq->chip_info->bq256xx_set_ts_ignore) {
+		ret = bq->chip_info->bq256xx_set_ts_ignore(bq, bq->init_data.ts_ignore);
+		if (ret)
+			goto out_put_bat_info;
+	}
+
+	bq->jeita_base_ichg = ichg;
+	bq->jeita_base_vbatreg = vbatreg;
+	bq->jeita_cfg_valid = true;
+
+out_put_bat_info:
+	if (bat_info)
+		power_supply_put_battery_info(bq->charger, bat_info);
+
+	return ret;
 }
 
 static int bq256xx_parse_dt(struct bq256xx_device *bq,
@@ -1930,6 +2337,8 @@ static int bq256xx_probe(struct i2c_client *client)
 	bq->usb2_phy = devm_usb_get_phy(dev, USB_PHY_TYPE_USB2);
 	bq->usb3_phy = devm_usb_get_phy(dev, USB_PHY_TYPE_USB3);
 
+	bq->user_charge_allowed = true;
+
 	ret = bq256xx_power_supply_init(bq, &psy_cfg, dev);
 	if (ret) {
 		dev_err(dev, "Failed to register power supply\n");
@@ -1941,11 +2350,19 @@ static int bq256xx_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	if (!IS_ERR_OR_NULL(bq->usb2_phy))
-		usb_register_notifier(bq->usb2_phy, &bq->usb_nb);
+	if (!IS_ERR_OR_NULL(bq->usb2_phy)) {
+		if (usb_register_notifier(bq->usb2_phy, &bq->usb_nb) == 0)
+			bq->usb2_nb_registered = true;
+		else
+			dev_warn(dev, "failed to register usb2 notifier\n");
+	}
 
-	if (!IS_ERR_OR_NULL(bq->usb3_phy))
-		usb_register_notifier(bq->usb3_phy, &bq->usb_nb);
+	if (!IS_ERR_OR_NULL(bq->usb3_phy)) {
+		if (usb_register_notifier(bq->usb3_phy, &bq->usb_nb) == 0)
+			bq->usb3_nb_registered = true;
+		else
+			dev_warn(dev, "failed to register usb3 notifier\n");
+	}
 
 	if (client->irq) {
 		ret = devm_request_threaded_irq(dev, client->irq, NULL,
@@ -1963,8 +2380,11 @@ static int bq256xx_probe(struct i2c_client *client)
 		return ret;
 	}
 
-	if (bq->jeita_enabled)
+	mutex_lock(&bq->lock);
+	bq->init_done = true;
+	if (bq->jeita_enabled && !bq->jeita_stopped)
 		schedule_delayed_work(&bq->jeita_work, msecs_to_jiffies(2000));
+	mutex_unlock(&bq->lock);
 
 	return ret;
 }
@@ -1972,18 +2392,76 @@ static int bq256xx_probe(struct i2c_client *client)
 static int bq256xx_suspend(struct device *dev)
 {
 	struct bq256xx_device *bq = dev_get_drvdata(dev);
+	int ret = 0;
+
+	mutex_lock(&bq->lock);
+	bq->jeita_stopped = true;
+	mutex_unlock(&bq->lock);
 
 	cancel_delayed_work_sync(&bq->jeita_work);
-	return 0;
+
+	if (bq->jeita_enabled) {
+		mutex_lock(&bq->lock);
+		/* Do not leave charging active while software JEITA is paused. */
+		ret = bq256xx_disable_charge_retry(bq, "suspend");
+		if (ret) {
+			bq->chg_hw_known = false;
+			bq->jeita_stopped = false;
+			schedule_delayed_work(&bq->jeita_work, 0);
+		} else {
+			bq->chg_hw_known = true;
+			bq->chg_hw_enabled = false;
+			bq->jeita_temp_valid = false;
+			bq->jeita_charge_allowed = false;
+		}
+		mutex_unlock(&bq->lock);
+	}
+	return ret;
 }
 
 static int bq256xx_resume(struct device *dev)
 {
 	struct bq256xx_device *bq = dev_get_drvdata(dev);
 
-	if (bq->jeita_enabled)
-		schedule_delayed_work(&bq->jeita_work, msecs_to_jiffies(1000));
+	mutex_lock(&bq->lock);
+	bq->jeita_stopped = false;
+	if (bq->jeita_enabled) {
+		bq->jeita_temp_valid = false;
+		bq->jeita_charge_allowed = false;
+		bq->jeita_cfg_valid = false;
+		bq->chg_hw_known = false;
+		bq->jeita_fault_suspended = false;
+		schedule_delayed_work(&bq->jeita_work, 0);
+	}
+	mutex_unlock(&bq->lock);
 	return 0;
+}
+
+static void bq256xx_shutdown(struct i2c_client *client)
+{
+	struct bq256xx_device *bq = i2c_get_clientdata(client);
+
+	if (!bq)
+		return;
+
+	mutex_lock(&bq->lock);
+	bq->jeita_stopped = true;
+	mutex_unlock(&bq->lock);
+
+	if (client->irq)
+		disable_irq(client->irq);
+
+	cancel_delayed_work_sync(&bq->jeita_work);
+	if (bq->jeita_enabled) {
+		mutex_lock(&bq->lock);
+		if (bq256xx_disable_charge_retry(bq, "shutdown"))
+			bq->chg_hw_known = false;
+		else {
+			bq->chg_hw_known = true;
+			bq->chg_hw_enabled = false;
+		}
+		mutex_unlock(&bq->lock);
+	}
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(bq256xx_pm_ops, bq256xx_suspend,
@@ -2033,6 +2511,7 @@ static struct i2c_driver bq256xx_driver = {
 		.acpi_match_table = bq256xx_acpi_match,
 	},
 	.probe = bq256xx_probe,
+	.shutdown = bq256xx_shutdown,
 	.id_table = bq256xx_i2c_ids,
 };
 module_i2c_driver(bq256xx_driver);
