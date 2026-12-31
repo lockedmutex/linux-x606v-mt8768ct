@@ -489,7 +489,8 @@
 	sd-uhs-sdr50;
 	sd-uhs-sdr104;
 	sd-uhs-ddr50;
-	cd-gpios = <&pio 1 GPIO_ACTIVE_LOW>;
+	/* TB-X606V GPIO 1 reads HIGH when card is inserted, LOW when removed (matches stock cd-gpios flag 0x00 / cd_level 0x01). */
+	cd-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
 	no-mmc;
 	no-sdio;
 	vmmc-supply = <&mt6357_vmch_reg>;
