@@ -7,6 +7,7 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
+#include <linux/atomic.h>
 #include <linux/clk.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -85,6 +86,8 @@ struct mtk_dvfsrc {
 	const struct dvfsrc_opp_desc *curr_opps;
 	void __iomem *regs;
 	int dram_type;
+	atomic64_t idle_timeouts;
+	atomic64_t wait_timeouts;
 };
 
 struct dvfsrc_soc_data {
@@ -569,6 +572,33 @@ static void dvfsrc_set_dram_level_v4(struct mtk_dvfsrc *dvfsrc, u32 level)
 	dvfsrc_writel(dvfsrc, DVFSRC_SW_REQ, val);
 }
 
+static void dvfsrc_log_timeout(struct mtk_dvfsrc *dvfsrc, const char *kind,
+			       u32 cmd, u64 data, s64 cnt)
+{
+	if (of_device_is_compatible(dvfsrc->dev->of_node,
+				    "mediatek,mt6765-dvfsrc")) {
+		u32 basic = readl(dvfsrc->regs + 0x0);
+		u32 sw_req = dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ);
+		u32 sw_req2 = dvfsrc_readl(dvfsrc, DVFSRC_SW_REQ2);
+		u32 level = dvfsrc_readl(dvfsrc, DVFSRC_LEVEL);
+		u32 sw_bw = dvfsrc_readl(dvfsrc, DVFSRC_SW_BW);
+
+		dev_warn_ratelimited(dvfsrc->dev,
+			"%u: %s timeout #%lld, data: %llu, last: %d -> %d (basic=0x%08x req=0x%08x req2=0x%08x level=0x%08x bw=0x%08x)\n",
+			cmd, kind, cnt, data,
+			dvfsrc->dvd->get_current_level(dvfsrc),
+			dvfsrc->dvd->get_target_level(dvfsrc),
+			basic, sw_req, sw_req2, level, sw_bw);
+		return;
+	}
+
+	dev_warn_ratelimited(dvfsrc->dev,
+		"%u: %s timeout #%lld, data: %llu, last: %d -> %d\n",
+		cmd, kind, cnt, data,
+		dvfsrc->dvd->get_current_level(dvfsrc),
+		dvfsrc->dvd->get_target_level(dvfsrc));
+}
+
 int mtk_dvfsrc_send_request(const struct device *dev, u32 cmd, u64 data)
 {
 	struct mtk_dvfsrc *dvfsrc = dev_get_drvdata(dev);
@@ -620,10 +650,9 @@ int mtk_dvfsrc_send_request(const struct device *dev, u32 cmd, u64 data)
 	ret = readx_poll_timeout_atomic(dvfsrc_is_idle, dvfsrc, state, state,
 					STARTUP_TIME_US, dvfsrc_poll_us(dvfsrc));
 	if (ret < 0) {
-		dev_warn(dvfsrc->dev,
-			 "%d: idle timeout, data: %llu, last: %d -> %d\n", cmd, data,
-			 dvfsrc->dvd->get_current_level(dvfsrc),
-			 dvfsrc->dvd->get_target_level(dvfsrc));
+		s64 cnt = atomic64_inc_return(&dvfsrc->idle_timeouts);
+
+		dvfsrc_log_timeout(dvfsrc, "idle", cmd, data, cnt);
 		return ret;
 	}
 
@@ -638,11 +667,9 @@ int mtk_dvfsrc_send_request(const struct device *dev, u32 cmd, u64 data)
 				     cmd, data, waited_us);
 
 	if (ret < 0) {
-		dev_warn(dvfsrc->dev,
-			 "%d: wait timeout, data: %llu, last: %d -> %d\n",
-			 cmd, data,
-			 dvfsrc->dvd->get_current_level(dvfsrc),
-			 dvfsrc->dvd->get_target_level(dvfsrc));
+		s64 cnt = atomic64_inc_return(&dvfsrc->wait_timeouts);
+
+		dvfsrc_log_timeout(dvfsrc, "wait", cmd, data, cnt);
 		return ret;
 	}
 
@@ -757,6 +784,33 @@ static int mt6765_dvfsrc_legacy_init(struct mtk_dvfsrc *dvfsrc)
 		 uv[0], uv[1], uv[2], uv[3]);
 	return 0;
 }
+
+static ssize_t idle_timeouts_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct mtk_dvfsrc *dvfsrc = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n",
+			  atomic64_read(&dvfsrc->idle_timeouts));
+}
+static DEVICE_ATTR_RO(idle_timeouts);
+
+static ssize_t wait_timeouts_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct mtk_dvfsrc *dvfsrc = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n",
+			  atomic64_read(&dvfsrc->wait_timeouts));
+}
+static DEVICE_ATTR_RO(wait_timeouts);
+
+static struct attribute *mtk_dvfsrc_attrs[] = {
+	&dev_attr_idle_timeouts.attr,
+	&dev_attr_wait_timeouts.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mtk_dvfsrc);
 
 static int mtk_dvfsrc_probe(struct platform_device *pdev)
 {
@@ -1060,6 +1114,7 @@ static struct platform_driver mtk_dvfsrc_driver = {
 	.driver = {
 		.name = "mtk-dvfsrc",
 		.of_match_table = mtk_dvfsrc_of_match,
+		.dev_groups = mtk_dvfsrc_groups,
 	},
 };
 module_platform_driver(mtk_dvfsrc_driver);
